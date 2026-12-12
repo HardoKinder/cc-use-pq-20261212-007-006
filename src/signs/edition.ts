@@ -1,9 +1,9 @@
-import { cleanText, fingerprint, id, integer, locale, revision, time, values, type Proof } from "../program/events.js";
+import { cleanText, fingerprint, id, integer, locale, revision, time, values, type Locale, type Proof } from "../program/events.js";
 import { type Program, orderProof } from "../program/intake.js";
 import { assembleBoard, type Board, type PublicNotice } from "./boards.js";
 import { FRAME_BUDGET, hash } from "../stream/framing.js";
 
-interface Body {
+export interface EditionBody {
   area: string;
   revision: number;
   from: number;
@@ -12,13 +12,25 @@ interface Body {
   locales: Board["locales"];
   notices: PublicNotice[];
 }
-export interface Edition extends Body {
+export interface Edition extends EditionBody {
   type: "route-board/1";
   digest: string;
 }
 
-function digest(body: Body) {
+export function editionDigest(body: EditionBody) {
   return hash(Buffer.from(JSON.stringify(body), "utf-8"));
+}
+
+/**
+ * Canonical notice order: start time, then display, then the declared language
+ * order. Board assembly already produces this order; stating it here lets a
+ * delta rebuild an edition that is byte-identical to a full publication.
+ */
+export function orderNotices(notices: readonly PublicNotice[], locales: readonly Locale[]) {
+  const rank = new Map(locales.map((lang, index) => [lang, index]));
+  return [...notices].sort((a, b) => a.start - b.start
+    || a.display.localeCompare(b.display, "en")
+    || (rank.get(a.requested) ?? 0) - (rank.get(b.requested) ?? 0));
 }
 
 export function publishBoard(data: Board) {
@@ -26,22 +38,22 @@ export function publishBoard(data: Board) {
   if (!name || !notices.length || unavailable.length || issues.length) {
     return null;
   }
-  const body = { area, revision, from, to, name, locales, notices };
-  const document: Edition = { type: "route-board/1", ...body, digest: digest(body) };
+  const body = { area, revision, from, to, name, locales, notices: orderNotices(notices, locales) };
+  const document: Edition = { type: "route-board/1", ...body, digest: editionDigest(body) };
   if (Buffer.byteLength(JSON.stringify(document)) > 8 * 1024 * 1024) {
     throw new RangeError("public edition exceeds archive budget");
   }
   return readEdition(document);
 }
 
-function proof(raw: unknown): Proof {
+export function readProof(raw: unknown): Proof {
   const row = values(raw, ["source", "ordinal", "from", "to", "payloadHash"]);
   const from = integer(row.from, 0, FRAME_BUDGET.bytes - 1, "first byte");
   return { source: id(row.source), ordinal: integer(row.ordinal, 1, FRAME_BUDGET.records, "ordinal"),
     from, to: integer(row.to, from + 1, FRAME_BUDGET.bytes, "last byte"), payloadHash: fingerprint(row.payloadHash) };
 }
 
-function notice(input: unknown): PublicNotice {
+export function readNotice(input: unknown): PublicNotice {
   const raw = values(input, ["display", "revision", "stop", "start", "end", "requested", "language", "text", "fallback", "witnesses"]);
   const start = time(raw.start);
   const end = integer(raw.end, start + 1, 43200, "notice end");
@@ -53,7 +65,7 @@ function notice(input: unknown): PublicNotice {
   if (!Array.isArray(raw.witnesses) || !raw.witnesses.length || raw.witnesses.length > 1024) {
     throw new RangeError("invalid witness range");
   }
-  const witnesses = raw.witnesses.map(proof);
+  const witnesses = raw.witnesses.map(readProof);
   if (witnesses.some((p, i) => i !== 0 && orderProof(witnesses[i - 1], p) >= 0)) {
     throw new RangeError("witness list is not sorted and unique");
   }
@@ -73,7 +85,7 @@ export function readEdition(raw: unknown): Edition {
   if (locales.some((x, i) => i > 0 && x <= locales[i - 1])) {
     throw new RangeError("duplicate or unordered language");
   }
-  const notices = row.notices.map(notice);
+  const notices = row.notices.map(readNotice);
   const keys = new Set<string>();
   for (const item of notices) {
     const key = item.display + "/" + item.requested;
@@ -84,7 +96,7 @@ export function readEdition(raw: unknown): Edition {
   }
   const body = { area: id(row.area), revision: revision(row.revision), from, to, name: cleanText(row.name), locales, notices };
   const fingerprinted = fingerprint(row.digest);
-  if (digest(body) !== fingerprinted) {
+  if (editionDigest(body) !== fingerprinted) {
     throw new RangeError("edition fingerprint does not verify");
   }
   return { type: row.type, ...body, digest: fingerprinted };

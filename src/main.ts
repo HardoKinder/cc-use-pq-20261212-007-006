@@ -10,8 +10,9 @@ import { explainDisplay, overlappingDisplays, routeHandoff } from "./signs/expla
 import { inventory } from "./program/intake.js";
 import { assembleBoard, boardDiff } from "./signs/boards.js";
 import { compareLanguages } from "./signs/localized.js";
-import { publishBoard, verifyBoard } from "./signs/edition.js";
+import { publishBoard, readEdition, verifyBoard } from "./signs/edition.js";
 import { bundledDigest, selectedOrigins } from "./signs/distribution.js";
+import { DELTA_BUDGET, openReceiver, planDelta, receivePacket, settle } from "./signs/delta.js";
 import { editorHistory, issueRegister, routeHistory, shutdownReport } from "./signs/reports.js";
 
 const HELP = [
@@ -31,6 +32,8 @@ const HELP = [
   "origins CHUNK RECEIPT LIMIT SOURCE...",
   "bundle CHUNK AREA VERSION FROM TO LOCALE BYTES SOURCE...",
   "diff CHUNK AREA VERSION FROM TO LOCALES BEFORE... -- AFTER...",
+  "delta CHUNK AREA VERSION FROM TO LOCALES INSTALLED SOURCE... -- NEXT...",
+  "apply-delta CHUNK INSTALLED PACKET...",
   "routes CHUNK AREA SOURCE...",
   "editors CHUNK AREA DISPLAY LOCALE SOURCE...",
   "language CHUNK AREA LANG1 LANG2 LIMIT SOURCE...",
@@ -118,6 +121,32 @@ export async function command(args: string[]) {
   }
   if (verb === "alerts") {
     return issueRegister(await source(fields.slice(5)), ...request(fields), numeric(fields[4], 1, 200));
+  }
+  if (verb === "delta") {
+    const split = fields.indexOf("--", 6);
+    if (split !== 6 || split === fields.length - 1 || fields.indexOf("--", split + 1) >= 0) {
+      throw new RangeError("separate the installed and next material lists with --");
+    }
+    const installed = await readEdition(await readDocument(get(fields, 5), 8 * 1024 * 1024));
+    const next = assembleBoard(await source(fields.slice(split + 1)), ...request(fields),
+      languages(get(fields, 4)));
+    return planDelta(installed, next);
+  }
+  if (verb === "apply-delta") {
+    const installed = await readEdition(await readDocument(get(fields, 0), 8 * 1024 * 1024));
+    if (fields.length < 2) {
+      throw new RangeError("provide at least one delta packet");
+    }
+    const pages = [];
+    for (const raw of fields.slice(1)) {
+      const packet = await readSource(location(raw), chunk, DELTA_BUDGET.packet);
+      pages.push(packet.data);
+    }
+    const state = openReceiver(installed);
+    for (const page of pages) {
+      receivePacket(state, page);
+    }
+    return settle(state);
   }
   if (verb === "diff") {
     const split = fields.indexOf("--", 5);
